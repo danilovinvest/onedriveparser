@@ -11,6 +11,7 @@ from onedrive_mcp.graph import (
     GraphClient,
     GraphError,
     item_path,
+    preview_size,
     search_path,
     split_path,
 )
@@ -234,3 +235,76 @@ async def test_delete_item_by_path_and_refuses_root() -> None:
             await client.delete_item(root_id)
         with pytest.raises(ValueError, match="root cannot be changed"):
             await client.update_item(root_id, new_name="x")
+
+
+PHOTO = {
+    "id": "ABC!8",
+    "name": "IMG_1.heic",
+    "size": 2_000_000,
+    "file": {"mimeType": "image/heic"},
+    "photo": {"takenDateTime": "2026-10-13T12:08:48Z"},
+}
+
+
+def test_drive_item_reads_photo_date() -> None:
+    assert DriveItem.from_graph(PHOTO).taken_at == "2026-10-13T12:08:48Z"
+    assert DriveItem.from_graph(FILE).taken_at is None
+
+
+@pytest.mark.parametrize("bad", [0, 63, 4097, -1])
+def test_preview_size_bounds(bad: int) -> None:
+    assert preview_size(1280) == "c1280x1280"
+    with pytest.raises(ValueError):
+        preview_size(bad)
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_preview_follows_redirect_without_token() -> None:
+    respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8/thumbnails/0/c1280x1280/content").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://media.example/t"})
+    )
+    media = respx.get("https://media.example/t").mock(
+        return_value=httpx.Response(200, content=b"jpeg")
+    )
+    data = await make_client().preview(DriveItem.from_graph(PHOTO), 1280, max_bytes=100)
+    assert data == b"jpeg"
+    assert "Authorization" not in media.calls[0].request.headers
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_preview_caps_size_and_refuses_folders() -> None:
+    respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8/thumbnails/0/c1280x1280/content").mock(
+        return_value=httpx.Response(200, content=b"x" * 50)
+    )
+    client = make_client()
+    with pytest.raises(ValueError):
+        await client.preview(DriveItem.from_graph(PHOTO), 1280, max_bytes=10)
+    with pytest.raises(ValueError):
+        await client.preview(DriveItem.from_graph(FOLDER), 1280, max_bytes=100)
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_download_url_original_and_missing() -> None:
+    route = respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8").mock(
+        return_value=httpx.Response(
+            200, json={**PHOTO, "@microsoft.graph.downloadUrl": "https://dl.example/f"}
+        )
+    )
+    client = make_client()
+    assert await client.download_url(DriveItem.from_graph(PHOTO)) == "https://dl.example/f"
+    route.mock(return_value=httpx.Response(200, json=PHOTO))
+    with pytest.raises(GraphError):
+        await client.download_url(DriveItem.from_graph(PHOTO))
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_download_url_rejects_rendering_without_https() -> None:
+    respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8/thumbnails").mock(
+        return_value=httpx.Response(200, json={"value": [{"c512x512": {"url": "http://x/t"}}]})
+    )
+    with pytest.raises(GraphError):
+        await make_client().download_url(DriveItem.from_graph(PHOTO), 512)

@@ -8,10 +8,12 @@ Tools exposed to Claude:
 
 | Tool | What it does |
 |---|---|
-| `list_folder` | List a folder by drive path (`Documents/Taxes`) or item id; root if empty |
+| `list_folder` | List a folder by drive path (`Documents/Taxes`) or item id; root if empty. Photos carry `taken_at` |
 | `search` | Search names and contents across the drive |
 | `get_metadata` | Size, type, dates and web link of one item |
 | `read_file` | Download a file and return its text (pdf, docx, xlsx, plain text) |
+| `view_image` | Show a photo to Claude as a JPEG rendered by OneDrive (HEIC and RAW included), longest side `max_side` px |
+| `download_link` | Short-lived URL (about an hour) that downloads the original, or a JPEG rendering with `max_side` |
 | `write_file` | Create a UTF-8 text file at a drive path (max 4 MB); replaces an existing file only with `overwrite` |
 | `create_folder` | Create a folder at a drive path; fails if the name is taken |
 | `move_item` | Move an item to another folder and/or rename it |

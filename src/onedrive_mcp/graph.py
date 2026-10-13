@@ -15,12 +15,15 @@ GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 # Personal OneDrive ids look like "ABCDEF0123456789!123"; business ids are
 # base32-ish. Anything else is rejected before it reaches a URL.
 _ITEM_ID_RE = re.compile(r"^[A-Za-z0-9!._-]{1,256}$")
-_ITEM_FIELDS = "id,name,size,file,folder,lastModifiedDateTime,webUrl,parentReference"
+_ITEM_FIELDS = "id,name,size,file,folder,photo,lastModifiedDateTime,webUrl,parentReference"
 _CONFLICT = "@microsoft.graph.conflictBehavior"
 # Characters OneDrive refuses in a file or folder name.
 _FORBIDDEN_NAME_CHARS = frozenset('"*:<>?/\\|')
 # Graph's simple upload (one PUT) is only guaranteed up to 4 MB.
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
+# Bounds of the longest side of a rendered preview, in pixels.
+MIN_PREVIEW_SIDE = 64
+MAX_PREVIEW_SIDE = 4096
 
 
 class GraphError(RuntimeError):
@@ -39,6 +42,8 @@ class DriveItem:
     last_modified: str | None
     web_url: str | None
     parent_path: str | None
+    # When the camera took the photo (EXIF), absent for anything else.
+    taken_at: str | None = None
 
     @classmethod
     def from_graph(cls, raw: dict[str, Any]) -> DriveItem:
@@ -51,6 +56,7 @@ class DriveItem:
             last_modified=raw.get("lastModifiedDateTime"),
             web_url=raw.get("webUrl"),
             parent_path=(raw.get("parentReference") or {}).get("path"),
+            taken_at=(raw.get("photo") or {}).get("takenDateTime"),
         )
 
 
@@ -94,11 +100,25 @@ def require_non_root(item_id: str | None, path: str | None) -> None:
         raise ValueError("Give a path or an item_id")
 
 
+def preview_size(max_side: int) -> str:
+    """Graph custom thumbnail size: fits a max_side square, keeps the ratio."""
+    if not MIN_PREVIEW_SIDE <= max_side <= MAX_PREVIEW_SIDE:
+        raise ValueError(
+            f"max_side must be between {MIN_PREVIEW_SIDE} and {MAX_PREVIEW_SIDE}, got {max_side}"
+        )
+    return f"c{max_side}x{max_side}"
+
+
 def search_path(query: str) -> str:
     if not query.strip():
         raise ValueError("Search query must not be empty")
     escaped = query.replace("'", "''")  # OData string literal escaping
     return f"/me/drive/root/search(q='{quote(escaped, safe='')}')"
+
+
+def _require_file(item: DriveItem) -> None:
+    if item.kind != "file":
+        raise ValueError(f"{item.name!r} is a folder, not a file")
 
 
 def _error_message(response: httpx.Response) -> str:
@@ -174,13 +194,37 @@ class GraphClient:
         return await self._collect(search_path(query), limit)
 
     async def download(self, item: DriveItem, max_bytes: int) -> bytes:
-        if item.kind != "file":
-            raise ValueError(f"{item.name!r} is a folder, not a file")
+        _require_file(item)
         if item.size > max_bytes:
             raise ValueError(
                 f"{item.name!r} is {item.size} bytes, above the {max_bytes} byte limit"
             )
-        url = GRAPH_BASE + item_path(item.id) + "/content"
+        return await self._stream(GRAPH_BASE + item_path(item.id) + "/content", item, max_bytes)
+
+    async def preview(self, item: DriveItem, max_side: int, max_bytes: int) -> bytes:
+        """JPEG rendering of a photo (HEIC and RAW included) or document page,
+        made by OneDrive, longest side at most `max_side` pixels."""
+        _require_file(item)
+        url = f"{GRAPH_BASE}{item_path(item.id)}/thumbnails/0/{preview_size(max_side)}/content"
+        return await self._stream(url, item, max_bytes)
+
+    async def download_url(self, item: DriveItem, max_side: int | None = None) -> str:
+        """Short-lived pre-authenticated URL: the original file, or a JPEG
+        rendering when `max_side` is given. Anyone holding it can download."""
+        _require_file(item)
+        base = GRAPH_BASE + item_path(item.id)
+        if max_side:
+            size = preview_size(max_side)
+            sets = (await self._get_json(base + "/thumbnails", {"select": size})).get("value", [])
+            url = ((sets[0] if sets else {}).get(size) or {}).get("url")
+        else:
+            url = (await self._get_json(base)).get("@microsoft.graph.downloadUrl")
+        if not url or not url.startswith("https://"):
+            kind = "rendering" if max_side else "download URL"
+            raise GraphError(404, f"OneDrive offers no {kind} for {item.name!r}")
+        return url
+
+    async def _stream(self, url: str, item: DriveItem, max_bytes: int) -> bytes:
         chunks: list[bytes] = []
         received = 0
         # The 302 to the download host drops Authorization (httpx cross-origin rule).

@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from typing import Any
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
@@ -27,6 +27,8 @@ server = MCPServer(
     instructions=(
         "Read and write access to the user's personal OneDrive. Use `search` or "
         "`list_folder` to find items, then `read_file` with the item id. "
+        "`view_image` shows a photo (HEIC included) so it can be described or "
+        "sorted with `move_item`; `download_link` gives a URL to fetch the file. "
         "`write_file`, `create_folder`, `move_item` and `delete_item` change the "
         "drive: confirm with the user before overwriting or deleting."
     ),
@@ -112,6 +114,35 @@ async def read_file(path: str = "", item_id: str = "") -> str:
     except Exception as exc:  # corrupt or encrypted document
         raise ValueError(f"Could not parse {item.name!r}: {exc}") from exc
     return truncate(text, settings.max_text_chars)
+
+
+@server.tool(annotations=READ_ONLY)
+@_user_errors
+async def view_image(path: str = "", item_id: str = "", max_side: int = 1280) -> Image:
+    """Show a photo or image so you can see it. OneDrive renders it as a JPEG
+    (HEIC and RAW included) whose longest side is at most `max_side` pixels
+    (64 to 4096). `list_folder` gives each photo's `taken_at`."""
+    if not (path or item_id):
+        raise ValueError("Give a path or an item_id")
+    client, settings = await _context()
+    item = await client.get_item(item_id or None, path or None)
+    data = await client.preview(item, max_side, settings.max_download_bytes)
+    return Image(data=data, format="jpeg")
+
+
+@server.tool(annotations=READ_ONLY)
+@_user_errors
+async def download_link(path: str = "", item_id: str = "", max_side: int = 0) -> dict[str, Any]:
+    """Get a short-lived URL (about an hour) that downloads the file without
+    signing in, e.g. with curl. With `max_side` (64 to 4096) the URL serves a
+    JPEG rendering instead of the original — use it for HEIC photos. Anyone
+    holding the URL can download the file: do not share it."""
+    if not (path or item_id):
+        raise ValueError("Give a path or an item_id")
+    client = await _client()
+    item = await client.get_item(item_id or None, path or None)
+    url = await client.download_url(item, max_side or None)
+    return {"name": item.name, "url": url, "format": "jpeg" if max_side else "original"}
 
 
 @server.tool(annotations=DESTRUCTIVE)

@@ -1,3 +1,4 @@
+import base64
 import json
 from pathlib import Path
 
@@ -34,7 +35,9 @@ def fake_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 async def test_tools_are_registered_with_annotations() -> None:
     async with Client(server.server) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-    read_only = {"list_folder", "search", "get_metadata", "read_file"}
+    read_only = {
+        "list_folder", "search", "get_metadata", "read_file", "view_image", "download_link"
+    }
     destructive = {"write_file", "delete_item"}
     assert set(tools) == read_only | destructive | {"create_folder", "move_item"}
     for name, tool in tools.items():
@@ -139,3 +142,52 @@ async def test_missing_config_is_explained(monkeypatch: pytest.MonkeyPatch) -> N
 @pytest.mark.parametrize(("given", "expected"), [(-5, 1), (0, 1), (50, 50), (10**9, 1000)])
 def test_limit_is_bounded(given: int, expected: int) -> None:
     assert server._bounded(given) == expected
+
+
+PHOTO = {"id": "ABC!8", "name": "IMG_1.heic", "size": 2_000_000, "file": {"mimeType": "image/heic"}}
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_view_image_returns_onedrive_jpeg_rendering(fake_context: None) -> None:
+    respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8").mock(
+        return_value=httpx.Response(200, json=PHOTO)
+    )
+    respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8/thumbnails/0/c800x800/content").mock(
+        return_value=httpx.Response(200, content=b"\xff\xd8jpeg")
+    )
+    async with Client(server.server) as client:
+        result = await client.call_tool("view_image", {"item_id": "ABC!8", "max_side": 800})
+    assert not result.is_error
+    image = result.content[0]
+    assert image.type == "image" and image.mime_type == "image/jpeg"
+    assert base64.b64decode(image.data) == b"\xff\xd8jpeg"
+
+
+@pytest.mark.anyio
+async def test_view_image_rejects_out_of_range_size(fake_context: None) -> None:
+    with respx.mock:
+        respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8").mock(
+            return_value=httpx.Response(200, json=PHOTO)
+        )
+        async with Client(server.server) as client:
+            result = await client.call_tool("view_image", {"item_id": "ABC!8", "max_side": 9000})
+    assert result.is_error
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_download_link_returns_rendering_url(fake_context: None) -> None:
+    respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8").mock(
+        return_value=httpx.Response(200, json=PHOTO)
+    )
+    respx.get(f"{GRAPH_BASE}/me/drive/items/ABC!8/thumbnails").mock(
+        return_value=httpx.Response(
+            200, json={"value": [{"c2048x2048": {"url": "https://media.example/t"}}]}
+        )
+    )
+    async with Client(server.server) as client:
+        result = await client.call_tool("download_link", {"item_id": "ABC!8", "max_side": 2048})
+    assert not result.is_error
+    assert result.structured_content["url"] == "https://media.example/t"
+    assert result.structured_content["format"] == "jpeg"
