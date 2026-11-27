@@ -1,4 +1,4 @@
-"""Command line entry point: `onedrive-mcp {login,logout,status,serve,serve-http}`."""
+"""Command line entry point: `onedrive-mcp {login,logout,status,serve,serve-http,serve-photos}`."""
 
 from __future__ import annotations
 
@@ -56,9 +56,16 @@ def _serve_http(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _serve_photos(_args: argparse.Namespace) -> int:
+    from onedrive_mcp.photos import run
+
+    run()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="onedrive-mcp")
-    parser.add_argument("command", choices=("login", "logout", "status", "serve", "serve-http"))
+    parser.add_argument("command", choices=("login", "logout", "status", "serve", "serve-http", "serve-photos"))
     parser.add_argument(
         "--open-browser",
         action="store_true",
@@ -71,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": _status,
         "serve": _serve,
         "serve-http": _serve_http,
+        "serve-photos": _serve_photos,
     }
     try:
         return handlers[args.command](args)

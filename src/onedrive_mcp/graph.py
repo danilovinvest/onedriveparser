@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import IO, Any
 from urllib.parse import quote
 
 import httpx
@@ -21,6 +22,11 @@ _CONFLICT = "@microsoft.graph.conflictBehavior"
 _FORBIDDEN_NAME_CHARS = frozenset('"*:<>?/\\|')
 # Graph's simple upload (one PUT) is only guaranteed up to 4 MB.
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
+# Upload session fragments must be a multiple of 320 KiB; Microsoft advises 5-10 MiB.
+UPLOAD_CHUNK_BYTES = 32 * 320 * 1024
+# Tries per fragment on throttling, 5xx or a dropped connection, and the longest wait.
+FRAGMENT_ATTEMPTS = 3
+MAX_RETRY_SECONDS = 30.0
 # Bounds of the longest side of a rendered preview, in pixels.
 MIN_PREVIEW_SIDE = 64
 MAX_PREVIEW_SIDE = 4096
@@ -44,6 +50,8 @@ class DriveItem:
     parent_path: str | None
     # When the camera took the photo (EXIF), absent for anything else.
     taken_at: str | None = None
+    # Content hash, when OneDrive offers it (personal accounts do).
+    sha1: str | None = None
 
     @classmethod
     def from_graph(cls, raw: dict[str, Any]) -> DriveItem:
@@ -57,6 +65,7 @@ class DriveItem:
             web_url=raw.get("webUrl"),
             parent_path=(raw.get("parentReference") or {}).get("path"),
             taken_at=(raw.get("photo") or {}).get("takenDateTime"),
+            sha1=((raw.get("file") or {}).get("hashes") or {}).get("sha1Hash"),
         )
 
 
@@ -119,6 +128,13 @@ def search_path(query: str) -> str:
 def _require_file(item: DriveItem) -> None:
     if item.kind != "file":
         raise ValueError(f"{item.name!r} is a folder, not a file")
+
+
+def _retry_delay(retry_after: str | None, attempt: int) -> float:
+    """Seconds before sending a fragment again: Retry-After when given, else 2, 4…"""
+    if retry_after and retry_after.strip().isdigit():
+        return min(float(retry_after.strip()), MAX_RETRY_SECONDS)
+    return min(2.0**attempt, MAX_RETRY_SECONDS)
 
 
 def _error_message(response: httpx.Response) -> str:
@@ -250,6 +266,98 @@ class GraphClient:
         params = {_CONFLICT: "replace" if overwrite else "fail"}
         response = await self._request("PUT", url, params, content=data)
         return DriveItem.from_graph(response.json())
+
+    async def upload_large(self, path: str, source: IO[bytes], size: int) -> DriveItem:
+        """Create the file at `path` through an upload session (any size),
+        reading `size` bytes from `source` one fragment at a time.
+
+        Fails with a 409 GraphError when the name is taken. The session URL is
+        pre-authenticated: the token must not be sent to it.
+        """
+        parent, name = split_path(path)
+        url = GRAPH_BASE + item_path(path=f"{parent}/{name}") + "/createUploadSession"
+        session = (await self._request("POST", url, json={"item": {_CONFLICT: "fail"}})).json()
+        upload_url = session.get("uploadUrl", "")
+        if not upload_url.startswith("https://"):
+            raise GraphError(0, "OneDrive returned no upload URL")
+        response: httpx.Response | None = None
+        for start in range(0, size, UPLOAD_CHUNK_BYTES):
+            chunk = await asyncio.to_thread(source.read, min(UPLOAD_CHUNK_BYTES, size - start))
+            if len(chunk) != min(UPLOAD_CHUNK_BYTES, size - start):
+                raise ValueError(f"Source ended at byte {start + len(chunk)} of {size}")
+            end = start + len(chunk) - 1
+            response = await self._put_fragment(upload_url, chunk, f"bytes {start}-{end}/{size}")
+        if response is None or response.status_code not in (200, 201):
+            raise GraphError(0, "Upload session ended without creating the file")
+        return DriveItem.from_graph(response.json())
+
+    async def _put_fragment(self, upload_url: str, chunk: bytes, content_range: str) -> httpx.Response:
+        """One fragment of an upload session, sent again on throttling, an outage
+        or a dropped connection: the same range is idempotent for the session."""
+        for attempt in range(1, FRAGMENT_ATTEMPTS + 1):
+            last = attempt == FRAGMENT_ATTEMPTS
+            try:
+                response = await self._http.put(
+                    upload_url, content=chunk, headers={"Content-Range": content_range}
+                )
+            except httpx.TransportError:
+                if last:
+                    raise
+                await asyncio.sleep(_retry_delay(None, attempt))
+                continue
+            transient = response.status_code == 429 or response.status_code >= 500
+            if transient and not last:
+                await asyncio.sleep(_retry_delay(response.headers.get("retry-after"), attempt))
+                continue
+            if response.status_code >= 400:
+                raise GraphError(response.status_code, _error_message(response))
+            return response
+        raise AssertionError("unreachable")  # the last attempt returns or raises
+
+    async def content_sha1(self, item: DriveItem, max_bytes: int) -> str:
+        """SHA-1 of the file's bytes (hex), streamed: never held in memory."""
+        _require_file(item)
+        if item.size > max_bytes:
+            raise ValueError(
+                f"{item.name!r} is {item.size} bytes, above the {max_bytes} byte limit"
+            )
+        url = GRAPH_BASE + item_path(item.id) + "/content"
+        digest = hashlib.sha1()
+        received = 0
+        async with self._http.stream("GET", url, headers=await self._headers()) as response:
+            if response.status_code >= 400:
+                await response.aread()
+                raise GraphError(response.status_code, _error_message(response))
+            async for chunk in response.aiter_bytes():
+                received += len(chunk)
+                if received > max_bytes:
+                    raise ValueError(f"{item.name!r} exceeded the {max_bytes} byte limit")
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    async def find(self, path: str) -> DriveItem | None:
+        """The item at `path`, or None when nothing is there."""
+        try:
+            return await self.get_item(path=path)
+        except GraphError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    async def ensure_folder(self, path: str) -> None:
+        """Create every missing folder of `path`, parents first."""
+        segments = [s for s in path.split("/") if s]
+        for depth in range(1, len(segments) + 1):
+            current = "/".join(segments[:depth])
+            existing = await self.find(current)
+            if existing is None:
+                try:
+                    await self.create_folder(current)
+                except GraphError as exc:
+                    if exc.status != 409:  # created meanwhile by a parallel upload
+                        raise
+            elif existing.kind != "folder":
+                raise ValueError(f"{current!r} exists and is not a folder")
 
     async def create_folder(self, path: str) -> DriveItem:
         parent, name = split_path(path)

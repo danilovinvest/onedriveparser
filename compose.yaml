@@ -5,6 +5,11 @@
 #   http — Streamable HTTP for claude.ai custom connectors. Listens on
 #          127.0.0.1:4310 only; a reverse proxy (Caddy) terminates TLS in front.
 #          Needs ONEDRIVE_MCP_TOKEN in .env (the secret in /mcp/<token>).
+#   photos — receives site-visit photos and videos from rdv.omptinfrastructure.online
+#          and files them under Images/Visites/<date>. Listens on 127.0.0.1:4330;
+#          Caddy checks the CRM session (forward_auth) before proxying to it.
+#          Bodies are spooled to the photo-spool volume: /tmp is a tmpfs, held in
+#          memory, and a 500 MB video would exceed mem_limit.
 services:
   mcp:
     build: .
@@ -40,5 +45,30 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  photos:
+    build: .
+    image: onedrive-mcp:latest
+    # ONEDRIVE_CLIENT_ID=..., ONEDRIVE_PHOTOS_ALLOWED_USERS=<CRM user ids, comma-separated>
+    env_file: .env
+    environment:
+      ONEDRIVE_PHOTOS_HOST: 0.0.0.0  # inside the container; published on 127.0.0.1 only
+      ONEDRIVE_PHOTOS_SPOOL: /spool
+    command: ["serve-photos"]
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:4330:8000"
+    volumes:
+      - token-data:/data
+      - photo-spool:/spool
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
 volumes:
   token-data:
+  photo-spool:

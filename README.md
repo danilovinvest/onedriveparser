@@ -154,6 +154,44 @@ Do not enable access logs for this host in the proxy (or make sure they do not
 record the path), and rotate the token (edit `.env`, `docker compose up -d
 http`) if it leaks.
 
+## Site-visit photos and videos (`serve-photos`)
+
+`onedrive-mcp serve-photos` is a small HTTP service, not an MCP transport. The
+visit app at `rdv.omptinfrastructure.online` (repo `pendantrdv`) posts original
+photos and videos to `POST /photos/upload`; each lands in
+`Images/Visites/<YYYY-MM-DD>/<YYYY-MM-DD>_<HH-MM-SS>.<ext>`, named after the shot
+time (start of recording for a video) sent in `X-Taken-At`, so reports can match
+them to the Plaud recording.
+With the optional `X-Client` header (URI-encoded client name, chosen in the app
+from the CRM agenda or a customer search) the day folder becomes
+`Images/Visites/<YYYY-MM-DD> – <Client>/`. The name is cleaned first: whitespace
+collapsed, control characters and `" * : < > ? / \ |` dropped, leading/trailing
+dots and spaces trimmed, 80 characters max; nothing left means the plain day folder.
+
+- It does **no access control**: it listens on `127.0.0.1:4330` (compose service
+  `photos`) and Caddy only proxies a request after `forward_auth` to the CRM
+  (`GET /v1/auth/me`) accepted the engineer's token.
+- Photos: jpg, png, heic, heif, webp, 40 MB max. Videos: mp4, mov, 500 MB max.
+  The first bytes must match the extension (an MP4/QuickTime brand for a video).
+- Bodies are spooled to `ONEDRIVE_PHOTOS_SPOOL` (compose: the `photo-spool`
+  volume) above 8 MB and hashed on the way, never held whole in memory. Do not
+  point it at a tmpfs: in the container `/tmp` counts against `mem_limit`.
+- Files above 4 MB go through a Graph upload session (10 MiB fragments), each
+  fragment sent up to 3 times on 429, 5xx or a dropped connection.
+- Four files at a time (spool: 4 × 500 MB at most). The first bytes are checked
+  as soon as they arrive; a sender silent for 30 s gets `408`. Uploads of the
+  same shot second wait for each other, others do not.
+- Caddy must let a 500 MB body through (`request_body max_size` on `/photos/*`).
+- Same second, different photo: `_2`, `_3`… Same name and same size: taken as
+  a retried upload, answered `200` with `"duplicate": true`.
+- `ONEDRIVE_PHOTOS_ROOT` (default `Images/Visites`), `ONEDRIVE_PHOTOS_PORT` (default 8000),
+  `ONEDRIVE_PHOTOS_SPOOL` (default: the system temp directory; must be writable).
+
+```bash
+docker compose up -d --build photos
+curl -s http://127.0.0.1:4330/photos/health
+```
+
 ## Configuration
 
 | Variable | Default |

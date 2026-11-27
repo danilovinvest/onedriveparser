@@ -92,3 +92,14 @@ def test_get_token_silent_failure_explains(tmp_path: Path) -> None:
     app = FakeApp([{"username": "me"}], {"error_description": "refresh token expired"})
     with pytest.raises(AuthError, match="refresh token expired"):
         provider_with(tmp_path, app).get_token()
+
+
+def test_get_token_reloads_cache_rotated_by_another_service(tmp_path: Path) -> None:
+    path = tmp_path / "c.json"
+    provider = provider_with(tmp_path, FakeApp([{"username": "u"}], {"access_token": "t"}))
+    other = msal.SerializableTokenCache()
+    other.deserialize('{"RefreshToken": {"k": {"secret": "rotated"}}}')
+    other.has_state_changed = True
+    save_cache(other, path)  # written by the other container
+    provider.get_token()
+    assert "rotated" in provider._cache.serialize()

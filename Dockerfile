@@ -17,8 +17,9 @@ COPY src ./src
 RUN uv sync --frozen --no-dev
 
 # Token cache lives in /data (named volume), owned by an unprivileged user.
+# /spool holds incoming site-visit videos (named volume, see compose.yaml).
 RUN useradd --system --uid 10001 --home-dir /app app \
-    && mkdir /data && chown app /data
+    && mkdir /data /spool && chown app /data /spool
 USER app
 
 ENV ONEDRIVE_TOKEN_CACHE=/data/token_cache.json
