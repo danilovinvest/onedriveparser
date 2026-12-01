@@ -6,10 +6,10 @@ the photo was taken or the video started, so a report writer can line them up
 with the Plaud recording of the visit. With an `X-Client` header (URI-encoded client name),
 the day folder becomes `<date> – <client>`.
 
-Access: the service listens on localhost only, and Caddy proxies a request
-only after `forward_auth` to the CRM (`GET /v1/auth/me`) accepted its bearer
-token. Here, `caller_id` then refuses restricted-scope tokens and accounts
-missing from ONEDRIVE_PHOTOS_ALLOWED_USERS.
+Access: the service verifies the CRM's bearer token itself (HS256 signature
+with CRM_JWT_SECRET, issuer, exp/nbf), whatever Caddy did before; it refuses a
+request carrying several Authorization headers. `caller_id` then refuses
+restricted-scope tokens and accounts missing from ONEDRIVE_PHOTOS_ALLOWED_USERS.
 
 Status codes, read by the app: 201 filed, 200 already there (retried upload),
 400/413/422 this file can never be filed, 403 account refused, 503 try later.
@@ -48,6 +48,7 @@ from onedrive_mcp.photo_checks import (
     extension_of,
     is_video,
     load_allowed_users,
+    load_jwt_secret,
     parse_taken_at,
 )
 
@@ -178,8 +179,11 @@ class UploadRequest:
     customer: str | None
 
 
-def parse_request(request: Request, allowed: frozenset[str]) -> UploadRequest:
-    user = caller_id(request.headers.get("authorization", ""), allowed)
+def parse_request(request: Request, allowed: frozenset[str], secret: bytes) -> UploadRequest:
+    credentials = request.headers.getlist("authorization")
+    if len(credentials) > 1:
+        raise AccessDenied("Several Authorization headers")
+    user = caller_id(credentials[0] if credentials else "", allowed, secret)
     taken_at = parse_taken_at(request.headers.get("x-taken-at", ""), datetime.now())
     ext = extension_of(unquote(request.headers.get("x-file-name", "")))
     customer = client_label(unquote(request.headers.get("x-client", "")))
@@ -187,7 +191,7 @@ def parse_request(request: Request, allowed: frozenset[str]) -> UploadRequest:
 
 
 def build_app(
-    client: PhotoDrive, root: str, allowed: frozenset[str], spool_dir: str | None = None
+    client: PhotoDrive, root: str, allowed: frozenset[str], secret: bytes, spool_dir: str | None = None
 ) -> Starlette:
     bodies = asyncio.Semaphore(MAX_PARALLEL_BODIES)
     # One upload at a time per shot second keeps "first free name" decisions
@@ -211,7 +215,7 @@ def build_app(
 
     async def upload(request: Request) -> JSONResponse:
         try:
-            req = parse_request(request, allowed)
+            req = parse_request(request, allowed, secret)
             async with bodies:
                 with await read_body(request, req.ext, spool_dir) as body:
                     stored = await store_locked(body, req)
@@ -284,12 +288,13 @@ def run(env: Mapping[str, str] | None = None) -> None:
     from onedrive_mcp.config import load_settings
 
     env = os.environ if env is None else env
+    secret = load_jwt_secret(env)  # before anything else: no secret, no service
     allowed = load_allowed_users(env)
     if not allowed:
         log.warning("ONEDRIVE_PHOTOS_ALLOWED_USERS is empty: every upload will be refused")
     provider = TokenProvider(load_settings(dict(env)))
     provider.get_token()  # fail at start, not on the first photo, when signed out
     client = GraphClient(provider.get_token)
-    app = build_app(client, load_root(env), allowed, load_spool(env))
+    app = build_app(client, load_root(env), allowed, secret, load_spool(env))
     host = env.get(HOST_ENV, "").strip() or DEFAULT_HOST
     uvicorn.run(app, host=host, port=load_port(env), log_level="info")

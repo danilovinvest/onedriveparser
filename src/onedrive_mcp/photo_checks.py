@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import re
+import time
 import unicodedata
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -14,6 +17,14 @@ from datetime import datetime, timedelta
 from onedrive_mcp.config import ConfigError
 
 ALLOWED_USERS_ENV = "ONEDRIVE_PHOTOS_ALLOWED_USERS"
+JWT_SECRET_ENV = "CRM_JWT_SECRET"
+# What the CRM signs (api/internal/auth/token.go): HS256 only, issuer "crm-api".
+JWT_ALGORITHM = "HS256"
+JWT_ISSUER = "crm-api"
+# Clock skew tolerated on exp and nbf, in seconds (the CRM's own check has none).
+JWT_LEEWAY = 30
+# The only token scope allowed to send photos: the CRM's 72 h upload token.
+PHOTO_UPLOAD_SCOPE = "photo-upload"
 # Same second, different photo (burst): <name>_2 … <name>_N.
 MAX_SAME_SECOND = 20
 EXTENSIONS = {
@@ -71,31 +82,79 @@ def load_allowed_users(env: Mapping[str, str]) -> frozenset[str]:
     return frozenset(ids)
 
 
-def _token_claims(authorization: str) -> dict[str, object]:
+def load_jwt_secret(env: Mapping[str, str]) -> bytes:
+    """The CRM's HMAC secret; missing or blank is a startup error (fail closed)."""
+    secret = env.get(JWT_SECRET_ENV, "").strip()
+    if not secret:
+        raise ConfigError(f"{JWT_SECRET_ENV} must be set to the CRM's JWT secret")
+    return secret.encode()
+
+
+def _b64url(segment: str) -> bytes:
+    try:
+        return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+    except (binascii.Error, ValueError) as exc:
+        raise AccessDenied("Unreadable token") from exc
+
+
+def _json_object(segment: str) -> dict[str, object]:
+    try:
+        value = json.loads(_b64url(segment))
+    except ValueError as exc:
+        raise AccessDenied("Unreadable token") from exc
+    if not isinstance(value, dict):
+        raise AccessDenied("Unreadable token")
+    return value
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _token_claims(authorization: str, secret: bytes, now: float) -> dict[str, object]:
+    """Claims of a bearer token the CRM signed, valid at `now` (epoch seconds).
+
+    Mirrors the CRM's `Parse`: HS256 only (`none`, other HMAC sizes and RSA
+    are refused), issuer `crm-api`, `exp` and `nbf` checked with JWT_LEEWAY
+    seconds of slack. `exp` is required here (the CRM always sets it).
+    """
     scheme, _, token = authorization.partition(" ")
     parts = token.split(".")
     if scheme.lower() != "bearer" or len(parts) != 3:
         raise AccessDenied("No bearer token")
-    payload = parts[1] + "=" * (-len(parts[1]) % 4)
-    try:
-        claims = json.loads(base64.urlsafe_b64decode(payload))
-    except (binascii.Error, ValueError) as exc:
-        raise AccessDenied("Unreadable token") from exc
-    if not isinstance(claims, dict):
-        raise AccessDenied("Unreadable token")
+    if not secret:
+        raise AccessDenied("Token cannot be verified")
+    if _json_object(parts[0]).get("alg") != JWT_ALGORITHM:
+        raise AccessDenied("Unexpected token algorithm")
+    expected = hmac.new(secret, f"{parts[0]}.{parts[1]}".encode(), hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, _b64url(parts[2])):
+        raise AccessDenied("Invalid token signature")
+    claims = _json_object(parts[1])
+    if claims.get("iss") != JWT_ISSUER:
+        raise AccessDenied("Unexpected token issuer")
+    exp, nbf = claims.get("exp"), claims.get("nbf")
+    if not _is_number(exp) or now > exp + JWT_LEEWAY:  # type: ignore[operator]
+        raise AccessDenied("Token expired")
+    if nbf is not None and (not _is_number(nbf) or now < nbf - JWT_LEEWAY):  # type: ignore[operator]
+        raise AccessDenied("Token not valid yet")
     return claims
 
 
-def caller_id(authorization: str, allowed: frozenset[str]) -> str:
+def caller_id(authorization: str, allowed: frozenset[str], secret: bytes, now: float | None = None) -> str:
     """CRM user id of the caller, if allowed to send photos.
 
-    The signature is NOT checked here: Caddy only proxies a request after
-    `forward_auth` to the CRM accepted this very Authorization header. This
-    adds what the CRM's `/v1/auth/me` does not check: no restricted scope
+    The token's signature, issuer and validity are verified here with the
+    CRM's secret, so this service does not depend on what sits in front of it
+    (Caddy `forward_auth`, a second Authorization header, a direct local call).
+    On top of what the CRM's `/v1/auth/me` checks: no restricted scope
     (a Telegram form token passes `/me`) and an explicit list of accounts.
+    A token without `scp` or with `scp == "photo-upload"` (the CRM's 72 h
+    upload token) is accepted; any other scope is refused. The account list
+    applies to both.
     """
-    claims = _token_claims(authorization)
-    if claims.get("scp"):
+    claims = _token_claims(authorization, secret, time.time() if now is None else now)
+    scope = claims.get("scp")
+    if scope and scope != PHOTO_UPLOAD_SCOPE:
         raise AccessDenied("Restricted token")
     subject = claims.get("sub")
     if not isinstance(subject, str) or subject.lower() not in allowed:

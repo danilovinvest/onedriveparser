@@ -168,9 +168,14 @@ from the CRM agenda or a customer search) the day folder becomes
 collapsed, control characters and `" * : < > ? / \ |` dropped, leading/trailing
 dots and spaces trimmed, 80 characters max; nothing left means the plain day folder.
 
-- It does **no access control**: it listens on `127.0.0.1:4330` (compose service
-  `photos`) and Caddy only proxies a request after `forward_auth` to the CRM
-  (`GET /v1/auth/me`) accepted the engineer's token.
+- It verifies the CRM's access token itself, not only through Caddy's
+  `forward_auth`: HS256 signature with `CRM_JWT_SECRET` (the same secret as the
+  CRM api; set it in the `.env` of the `photos` service, **the service refuses to
+  start without it**), issuer `crm-api`, `exp` required, `exp`/`nbf` with 30 s of
+  leeway, `alg` other than HS256 (`none`, HS512, RS256) refused. A request with
+  several `Authorization` headers gets `403`. Then only tokens without a scope or
+  with `photo-upload`, and accounts in `ONEDRIVE_PHOTOS_ALLOWED_USERS`, pass.
+  It listens on `127.0.0.1:4330` (compose service `photos`).
 - Photos: jpg, png, heic, heif, webp, 40 MB max. Videos: mp4, mov, 500 MB max.
   The first bytes must match the extension (an MP4/QuickTime brand for a video).
 - Bodies are spooled to `ONEDRIVE_PHOTOS_SPOOL` (compose: the `photo-spool`

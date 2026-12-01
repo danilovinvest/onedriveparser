@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import io
 import json
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import datetime
@@ -24,6 +26,7 @@ from onedrive_mcp.graph import (
 )
 from onedrive_mcp.photo_body import Payload, Stalled, spool
 from onedrive_mcp.photo_checks import (
+    JWT_SECRET_ENV,
     AccessDenied,
     PhotoError,
     TooLarge,
@@ -34,6 +37,7 @@ from onedrive_mcp.photo_checks import (
     extension_of,
     is_video,
     load_allowed_users,
+    load_jwt_secret,
     parse_taken_at,
 )
 from onedrive_mcp.photos import MAX_PHOTO_BYTES, HashPending, build_app, store_photo
@@ -49,11 +53,30 @@ DAY = "Images/Visites/2026-11-12"
 CLIENT_DAY = "Images/Visites/2026-11-12 \u2013 Mme Dupont"
 
 
-def bearer(claims: dict[str, object]) -> str:
-    def part(obj: object) -> str:
-        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+SECRET = b"test-secret-of-the-photo-service"
+CLOCK = time.time()  # tokens are valid for an hour around it
 
-    return f"Bearer {part({'alg': 'HS256'})}.{part(claims)}.sig"
+
+def _part(obj: object) -> str:
+    return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+
+def signed(
+    claims: dict[str, object],
+    secret: bytes = SECRET,
+    header: dict[str, object] | None = None,
+    digest: str = "sha256",
+) -> str:
+    head = _part(header if header is not None else {"alg": "HS256", "typ": "JWT"})
+    body = f"{head}.{_part(claims)}"
+    sig = hmac.new(secret, body.encode(), digest).digest()
+    return f"{body}.{base64.urlsafe_b64encode(sig).decode().rstrip('=')}"
+
+
+def bearer(claims: dict[str, object], **kwargs: object) -> str:
+    """A token the CRM would issue: issuer, iat/nbf/exp around CLOCK, then `claims`."""
+    base = {"iss": "crm-api", "iat": CLOCK - 10, "nbf": CLOCK - 10, "exp": CLOCK + 3600}
+    return "Bearer " + signed({**base, **claims}, **kwargs)  # type: ignore[arg-type]
 
 
 def make_client() -> GraphClient:
@@ -73,7 +96,7 @@ def item(name: str, data: bytes, folder: bool = False) -> DriveItem:
 
 def test_caller_id_requires_listed_unscoped_account() -> None:
     allowed = frozenset({USER})
-    assert caller_id(bearer({"sub": USER.upper()}), allowed) == USER
+    assert caller_id(bearer({"sub": USER.upper()}), allowed, SECRET, CLOCK) == USER
     for header in [
         bearer({"sub": USER, "scp": "telegram-webapp"}),
         bearer({"sub": "11111111-1111-1111-1111-111111111111"}),
@@ -83,7 +106,86 @@ def test_caller_id_requires_listed_unscoped_account() -> None:
         "",
     ]:
         with pytest.raises(AccessDenied):
-            caller_id(header, allowed)
+            caller_id(header, allowed, SECRET, CLOCK)
+
+
+def test_caller_id_accepts_photo_upload_scope() -> None:
+    allowed = frozenset({USER})
+    assert caller_id(bearer({"sub": USER.upper(), "scp": "photo-upload"}), allowed, SECRET, CLOCK) == USER
+
+
+def test_caller_id_photo_upload_scope_still_needs_listed_account() -> None:
+    other = "11111111-1111-1111-1111-111111111111"
+    with pytest.raises(AccessDenied, match="not allowed"):
+        caller_id(bearer({"sub": other, "scp": "photo-upload"}), frozenset({USER}), SECRET, CLOCK)
+
+
+@pytest.mark.parametrize("scope", ["telegram-webapp", "unknown", "photo-upload-x", "Photo-Upload", ["photo-upload"]])
+def test_caller_id_refuses_other_scopes(scope: object) -> None:
+    with pytest.raises(AccessDenied, match="Restricted token"):
+        caller_id(bearer({"sub": USER, "scp": scope}), frozenset({USER}), SECRET, CLOCK)
+
+
+def _denied(header: str) -> None:
+    with pytest.raises(AccessDenied):
+        caller_id(header, frozenset({USER}), SECRET, CLOCK)
+
+
+def test_caller_id_accepts_a_valid_signed_token() -> None:
+    assert caller_id(bearer({"sub": USER}), frozenset({USER}), SECRET, CLOCK) == USER
+
+
+def test_caller_id_refuses_a_bad_signature() -> None:
+    _denied(bearer({"sub": USER}, secret=b"another-secret"))
+    valid = bearer({"sub": USER})
+    _denied(valid[:-2] + ("AA" if not valid.endswith("AA") else "BB"))
+
+
+def test_caller_id_refuses_alg_none_and_other_algorithms() -> None:
+    _denied(bearer({"sub": USER}, header={"alg": "none", "typ": "JWT"}) .rsplit(".", 1)[0] + ".")
+    _denied(bearer({"sub": USER}, header={"alg": "none"}))
+    _denied(bearer({"sub": USER}, header={"alg": "HS512", "typ": "JWT"}, digest="sha512"))
+    _denied(bearer({"sub": USER}, header={"alg": "HS384", "typ": "JWT"}, digest="sha384"))
+    _denied(bearer({"sub": USER}, header={"alg": "RS256", "typ": "JWT"}))
+    _denied(bearer({"sub": USER}, header={"typ": "JWT"}))
+
+
+@pytest.mark.parametrize("issuer", ["someone-else", "", None])
+def test_caller_id_refuses_a_wrong_issuer(issuer: object) -> None:
+    _denied(bearer({"sub": USER, "iss": issuer}))
+
+
+def test_caller_id_refuses_a_missing_issuer() -> None:
+    claims = {"sub": USER, "nbf": CLOCK - 10, "exp": CLOCK + 3600}
+    _denied("Bearer " + signed(claims))
+
+
+def test_caller_id_refuses_an_expired_token_beyond_the_leeway() -> None:
+    _denied(bearer({"sub": USER, "exp": CLOCK - 31}))
+    assert caller_id(bearer({"sub": USER, "exp": CLOCK - 5}), frozenset({USER}), SECRET, CLOCK) == USER
+
+
+def test_caller_id_refuses_a_token_without_expiry() -> None:
+    claims = {"iss": "crm-api", "sub": USER, "nbf": CLOCK - 10}
+    _denied("Bearer " + signed(claims))
+
+
+def test_caller_id_refuses_a_token_not_valid_yet_beyond_the_leeway() -> None:
+    _denied(bearer({"sub": USER, "nbf": CLOCK + 31}))
+    assert caller_id(bearer({"sub": USER, "nbf": CLOCK + 5}), frozenset({USER}), SECRET, CLOCK) == USER
+
+
+@pytest.mark.parametrize("subject", [None, "", 42])
+def test_caller_id_refuses_a_missing_subject(subject: object) -> None:
+    claims = {"iss": "crm-api", "nbf": CLOCK - 10, "exp": CLOCK + 3600}
+    _denied("Bearer " + signed(claims if subject is None else {**claims, "sub": subject}))
+
+
+def test_load_jwt_secret_fails_closed() -> None:
+    assert load_jwt_secret({JWT_SECRET_ENV: "s3cret"}) == b"s3cret"
+    for env in ({}, {JWT_SECRET_ENV: ""}, {JWT_SECRET_ENV: "   "}):
+        with pytest.raises(ConfigError, match=JWT_SECRET_ENV):
+            load_jwt_secret(env)
 
 
 def test_load_allowed_users() -> None:
@@ -485,7 +587,7 @@ async def test_spool_refuses_above_the_limit() -> None:
 
 
 def app_client(drive: FakeDrive, spool_dir: str | None = None) -> TestClient:
-    return TestClient(build_app(drive, "Images/Visites", frozenset({USER}), spool_dir))
+    return TestClient(build_app(drive, "Images/Visites", frozenset({USER}), SECRET, spool_dir))
 
 
 def post(client: TestClient, body: bytes, **headers: str) -> httpx.Response:
@@ -511,6 +613,21 @@ def test_endpoint_refuses_unlisted_and_scoped_tokens() -> None:
     scoped = bearer({"sub": USER, "scp": "telegram-webapp"})
     assert post(client, JPEG, Authorization=scoped).status_code == 403
     assert post(client, JPEG, Authorization="").status_code == 403
+
+
+def test_endpoint_refuses_two_authorization_headers() -> None:
+    drive = FakeDrive()
+    client = app_client(drive)
+    forged = bearer({"sub": USER}, secret=b"forged")
+    headers = [
+        ("Authorization", bearer({"sub": USER})),
+        ("Authorization", forged),
+        ("X-Taken-At", "2026-11-12T14:32:05"),
+        ("X-File-Name", "a.jpg"),
+    ]
+    assert client.post("/photos/upload", content=JPEG, headers=headers).status_code == 403
+    assert client.post("/photos/upload", content=JPEG, headers=headers[::-1]).status_code == 403
+    assert post(client, JPEG, Authorization=forged).status_code == 403
 
 
 def test_endpoint_rejects_bad_requests() -> None:
@@ -577,3 +694,10 @@ def test_endpoint_size_limit_depends_on_kind() -> None:
 def test_endpoint_refuses_a_photo_named_as_a_video() -> None:
     response = post(app_client(FakeDrive()), JPEG, **{"X-File-Name": "a.mp4"})
     assert response.status_code == 400
+
+
+def test_run_refuses_to_start_without_the_jwt_secret() -> None:
+    from onedrive_mcp.photos import run
+
+    with pytest.raises(ConfigError, match=JWT_SECRET_ENV):
+        run({"ONEDRIVE_PHOTOS_ALLOWED_USERS": USER})
