@@ -86,6 +86,23 @@ def test_caller_id_requires_listed_unscoped_account() -> None:
             caller_id(header, allowed)
 
 
+def test_caller_id_accepts_photo_upload_scope() -> None:
+    allowed = frozenset({USER})
+    assert caller_id(bearer({"sub": USER.upper(), "scp": "photo-upload"}), allowed) == USER
+
+
+def test_caller_id_photo_upload_scope_still_needs_listed_account() -> None:
+    other = "11111111-1111-1111-1111-111111111111"
+    with pytest.raises(AccessDenied, match="not allowed"):
+        caller_id(bearer({"sub": other, "scp": "photo-upload"}), frozenset({USER}))
+
+
+@pytest.mark.parametrize("scope", ["telegram-webapp", "unknown", "photo-upload-x", "Photo-Upload", ["photo-upload"]])
+def test_caller_id_refuses_other_scopes(scope: object) -> None:
+    with pytest.raises(AccessDenied, match="Restricted token"):
+        caller_id(bearer({"sub": USER, "scp": scope}), frozenset({USER}))
+
+
 def test_load_allowed_users() -> None:
     assert load_allowed_users({}) == frozenset()
     assert load_allowed_users({"ONEDRIVE_PHOTOS_ALLOWED_USERS": f" {USER.upper()} ,"}) == {USER}

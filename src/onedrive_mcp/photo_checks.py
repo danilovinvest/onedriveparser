@@ -14,6 +14,8 @@ from datetime import datetime, timedelta
 from onedrive_mcp.config import ConfigError
 
 ALLOWED_USERS_ENV = "ONEDRIVE_PHOTOS_ALLOWED_USERS"
+# The only token scope allowed to send photos: the CRM's 72 h upload token.
+PHOTO_UPLOAD_SCOPE = "photo-upload"
 # Same second, different photo (burst): <name>_2 … <name>_N.
 MAX_SAME_SECOND = 20
 EXTENSIONS = {
@@ -93,9 +95,13 @@ def caller_id(authorization: str, allowed: frozenset[str]) -> str:
     `forward_auth` to the CRM accepted this very Authorization header. This
     adds what the CRM's `/v1/auth/me` does not check: no restricted scope
     (a Telegram form token passes `/me`) and an explicit list of accounts.
+    A token without `scp` or with `scp == "photo-upload"` (the CRM's 72 h
+    upload token) is accepted; any other scope is refused. The account list
+    applies to both.
     """
     claims = _token_claims(authorization)
-    if claims.get("scp"):
+    scope = claims.get("scp")
+    if scope and scope != PHOTO_UPLOAD_SCOPE:
         raise AccessDenied("Restricted token")
     subject = claims.get("sub")
     if not isinstance(subject, str) or subject.lower() not in allowed:
