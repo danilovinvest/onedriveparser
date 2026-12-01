@@ -48,7 +48,8 @@ services:
   photos:
     build: .
     image: onedrive-mcp:latest
-    # ONEDRIVE_CLIENT_ID=..., ONEDRIVE_PHOTOS_ALLOWED_USERS=<CRM user ids, comma-separated>
+    # ONEDRIVE_CLIENT_ID=..., ONEDRIVE_PHOTOS_ALLOWED_USERS=<CRM user ids, comma-separated>,
+    # CRM_JWT_SECRET=<the CRM api's JWT secret; the service refuses to start without it>
     env_file: .env
     environment:
       ONEDRIVE_PHOTOS_HOST: 0.0.0.0  # inside the container; published on 127.0.0.1 only
